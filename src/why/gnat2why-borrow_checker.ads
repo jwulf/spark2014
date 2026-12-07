@@ -124,9 +124,38 @@
 --  get read-write permission, which can be specified using the node's
 --  Children_Permission field.
 
+with Ada.Containers.Vectors;
 with Types; use Types;
 
 package Gnat2Why.Borrow_Checker is
+
+   type Index_Pair is record
+      Borrowed_Index : Node_Id;
+      Access_Index   : Node_Id;
+   end record;
+   --  Corresponding index expressions in a borrowed path and in a path
+   --  accessed while it is borrowed.
+
+   package Index_Pair_Vectors is new
+     Ada.Containers.Vectors (Positive, Index_Pair);
+
+   type Disjointness_Obligation is record
+      Borrowed    : Node_Id;
+      Access_Expr : Node_Id;
+      Pairs       : Index_Pair_Vectors.Vector;
+   end record;
+   --  The paths Borrowed and Access_Expr do not overlap if the indexes of at
+   --  least one of Pairs are different. The indexes in a borrowed path do
+   --  not change during the borrow, so this can be checked by proof at the
+   --  point of the access.
+
+   package Obligation_Vectors is new
+     Ada.Containers.Vectors (Positive, Disjointness_Obligation);
+
+   function Disjointness_Obligations
+     (Stmt_Or_Decl : Node_Id) return Obligation_Vectors.Vector;
+   --  Return the obligations that proof must discharge before Stmt_Or_Decl
+   --  for the borrow checker to accept it.
 
    procedure Check_Entity (E : Entity_Id);
    --  The entry point of this package. It analyzes an entity and reports

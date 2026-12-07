@@ -1,0 +1,54 @@
+p.adb:4:30: info: in reconstructed value at the end of the borrow at p.adb:4
+p.adb:4:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:4:33: info: in reconstructed value at the end of the borrow at p.adb:4
+p.adb:4:33: info: index check proved (CVC5: 2 VC)
+p.adb:5:30: info: assertion proved (CVC5: 1 VC)
+p.adb:5:30: info: in reconstructed value at the end of the borrow at p.adb:5
+p.adb:5:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:5:33: info: in reconstructed value at the end of the borrow at p.adb:5
+p.adb:5:33: info: index check proved (CVC5: 2 VC)
+p.adb:7:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:8:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:12:30: info: in reconstructed value at the end of the borrow at p.adb:12
+p.adb:12:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:12:33: info: in reconstructed value at the end of the borrow at p.adb:12
+p.adb:12:33: info: index check proved (CVC5: 2 VC)
+p.adb:13:30: info: in reconstructed value at the end of the borrow at p.adb:13
+p.adb:13:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:13:30: medium: assertion might fail [reason for check: object might overlap with object borrowed at line 12] [possible fix: precondition of subprogram at p.ads:15 should mention X] [provers reached step limit before completing the proof]
+p.adb:13:33: info: in reconstructed value at the end of the borrow at p.adb:13
+p.adb:13:33: info: index check proved (CVC5: 2 VC)
+p.adb:15:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:16:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:20:29: info: in reconstructed value at the end of the borrow at p.adb:20
+p.adb:20:29: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:20:32: info: in reconstructed value at the end of the borrow at p.adb:20
+p.adb:20:32: info: index check proved (CVC5: 2 VC)
+p.adb:22:07: info: assertion proved (CVC5: 1 VC)
+p.adb:22:10: info: index check proved (CVC5: 2 VC)
+p.adb:23:09: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:29:25: info: overflow check proved (CVC5: 2 VC)
+p.adb:34:29: info: in reconstructed value at the end of the borrow at p.adb:34
+p.adb:34:29: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:34:32: info: in reconstructed value at the end of the borrow at p.adb:34
+p.adb:34:32: info: index check proved (CVC5: 2 VC)
+p.adb:36:13: info: assertion proved (CVC5: 1 VC)
+p.adb:36:16: info: index check proved (CVC5: 2 VC)
+p.adb:37:09: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:41:30: info: in reconstructed value at the end of the borrow at p.adb:41
+p.adb:41:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:41:33: info: in reconstructed value at the end of the borrow at p.adb:41
+p.adb:41:33: info: index check proved (CVC5: 2 VC)
+p.adb:41:37: info: in reconstructed value at the end of the borrow at p.adb:41
+p.adb:41:37: info: index check proved (CVC5: 2 VC)
+p.adb:42:30: info: assertion proved (CVC5: 1 VC)
+p.adb:42:30: info: in reconstructed value at the end of the borrow at p.adb:42
+p.adb:42:30: info: null exclusion check proved (CVC5: 1 VC)
+p.adb:42:33: info: in reconstructed value at the end of the borrow at p.adb:42
+p.adb:42:33: info: index check proved (CVC5: 2 VC)
+p.adb:42:37: info: in reconstructed value at the end of the borrow at p.adb:42
+p.adb:42:37: info: index check proved (CVC5: 2 VC)
+p.adb:44:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.adb:45:10: info: pointer dereference check proved (CVC5: 1 VC)
+p.ads:35:25: info: index check proved (CVC5: 2 VC)
+p.ads:36:25: info: index check proved (CVC5: 2 VC)

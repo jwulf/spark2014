@@ -44,6 +44,7 @@ with Flow_Utility.Initialization;    use Flow_Utility.Initialization;
 with GNAT.Source_Info;
 with GNATCOLL.Symbols;               use GNATCOLL.Symbols;
 with Gnat2Why_Args;
+with Gnat2Why.Borrow_Checker;        use Gnat2Why.Borrow_Checker;
 with Gnat2Why.Data_Decomposition;    use Gnat2Why.Data_Decomposition;
 with Gnat2Why.Error_Messages;        use Gnat2Why.Error_Messages;
 with Gnat2Why.Expr.Aggregates;       use Gnat2Why.Expr.Aggregates;
@@ -942,6 +943,12 @@ package body Gnat2Why.Expr is
      (Decl : Node_Id; Params : Transformation_Params) return W_Prog_Id;
    --  Transform a declaration. Return a program that takes into account the
    --  dynamic semantics of the declaration (checks and assumptions).
+
+   function Transform_Disjointness_Checks
+     (Stmt_Or_Decl : Node_Id; Params : Transformation_Params) return W_Prog_Id;
+   --  Return a program checking that the paths accessed in Stmt_Or_Decl are
+   --  disjoint from the borrowed expressions they could overlap with, as
+   --  required by the borrow checker.
 
    function Transform_Expr_Or_Identifier
      (N      : Node_Or_Entity_Id;
@@ -23191,8 +23198,65 @@ package body Gnat2Why.Expr is
          end;
       end if;
 
+      if Nkind (Decl) = N_Object_Declaration then
+         R := +Sequence (Transform_Disjointness_Checks (Decl, Params), R);
+      end if;
+
       return +Insert_Cnt_Loc_Label (Decl, +R);
    end Transform_Declaration;
+
+   -----------------------------------
+   -- Transform_Disjointness_Checks --
+   -----------------------------------
+
+   function Transform_Disjointness_Checks
+     (Stmt_Or_Decl : Node_Id; Params : Transformation_Params) return W_Prog_Id
+   is
+      Result : W_Statement_Sequence_Id := Void_Sequence;
+   begin
+      for Obligation of Disjointness_Obligations (Stmt_Or_Decl) loop
+         declare
+            Disjuncts : W_Pred_Array (1 .. Integer (Obligation.Pairs.Length));
+            Last      : Natural := 0;
+         begin
+            for Pair of Obligation.Pairs loop
+               declare
+                  Ty : constant W_Type_Id :=
+                    Base_Why_Type (Pair.Borrowed_Index, Pair.Access_Index);
+               begin
+                  Last := Last + 1;
+                  Disjuncts (Last) :=
+                    New_Comparison
+                      (Symbol => Why_Neq,
+                       Left   =>
+                         Transform_Term (Pair.Borrowed_Index, Ty, Params),
+                       Right  =>
+                         Transform_Term (Pair.Access_Index, Ty, Params));
+               end;
+            end loop;
+
+            --  ??? Use a dedicated check kind. This requires a matching
+            --  change in gnatwhy3.
+
+            Append
+              (Result,
+               New_Located_Assert
+                 (Ada_Node   => Obligation.Access_Expr,
+                  Pred       => New_Or_Pred (Disjuncts),
+                  Reason     => VC_Assert,
+                  Kind       => EW_Assert,
+                  Check_Info =>
+                    New_Check_Info
+                      (Details =>
+                         "object might overlap with object borrowed at line"
+                         & Logical_Line_Number'Image
+                             (Get_Logical_Line_Number
+                                (Sloc (Obligation.Borrowed))))));
+         end;
+      end loop;
+
+      return +Result;
+   end Transform_Disjointness_Checks;
 
    ----------------------------
    -- Transform_Declarations --
@@ -30083,6 +30147,12 @@ package body Gnat2Why.Expr is
                 Assert_And_Cut_Expr => Cut_Assertion_Expr,
                 Assert_And_Cut      => Cut_Assertion));
    begin
+      if Nkind (Stmt_Or_Decl)
+        in N_Assignment_Statement | N_Procedure_Call_Statement
+      then
+         Append (Seq, Transform_Disjointness_Checks (Stmt_Or_Decl, Params));
+      end if;
+
       Append (Seq, Prog);
 
       --  If we are translating a label, catch the exception which may have

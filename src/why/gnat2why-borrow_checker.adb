@@ -24,7 +24,7 @@
 ------------------------------------------------------------------------------
 
 with Ada.Containers;            use Ada.Containers;
-with Ada.Containers.Vectors;
+with Ada.Containers.Hashed_Maps;
 with Ada.Unchecked_Deallocation;
 with Atree;                     use Atree;
 with Checked_Types;             use Checked_Types;
@@ -47,10 +47,12 @@ with Sinfo.Utils;               use Sinfo.Utils;
 with Snames;                    use Snames;
 with SPARK_Definition;          use SPARK_Definition;
 with SPARK_Definition.Annotate; use SPARK_Definition.Annotate;
+with SPARK_Atree;
 with SPARK_Util;                use SPARK_Util;
 with SPARK_Util.Subprograms;    use SPARK_Util.Subprograms;
 with SPARK_Util.Types;          use SPARK_Util.Types;
 with Treepr;                    use Treepr;
+with Uintp;                     use Uintp;
 with VC_Kinds;                  use VC_Kinds;
 
 use all type Ada.Containers.Count_Type;
@@ -807,11 +809,45 @@ package body Gnat2Why.Borrow_Checker is
    procedure Check_Not_Observed (Expr : Expr_Or_Ent; Root : Entity_Id);
    --  Check expression Expr originating in Root was not observed
 
-   function Check_On_Borrowed (Expr : Expr_Or_Ent) return Node_Id;
-   --  Return a previously borrowed expression in conflict with Expr if any
+   function Check_On_Borrowed
+     (Expr        : Expr_Or_Ent;
+      Obligations : access Obligation_Vectors.Vector := null) return Node_Id;
+   --  Return a previously borrowed expression in conflict with Expr if any.
+   --  If Obligations is not null, borrowed expressions which are in conflict
+   --  with Expr only if some indexes are equal are not returned. Instead,
+   --  the corresponding obligations are appended to Obligations.
 
    function Check_On_Observed (Expr : Expr_Or_Ent) return Node_Id;
    --  Return a previously observed expression in conflict with Expr if any
+
+   function Disjointness_Check_Anchor (Expr : Node_Id) return Node_Id;
+   --  Return the statement or declaration before which the disjointness of
+   --  Expr with borrowed expressions can be checked by proof, or Empty if
+   --  there is none. The values of indexes in Expr must be the same before
+   --  the statement and when Expr is evaluated, so loops and expressions
+   --  which introduce new bindings are excluded.
+
+   function Is_Frozen_Index (Expr : Node_Id) return Boolean;
+   --  Return True if the value of the index expression Expr cannot change
+   --  during the borrow, as it only depends on constants and literals. This
+   --  holds for borrowing declarations (SPARK RM 4.4(2)), but not
+   --  necessarily for reborrows.
+
+   procedure Record_Obligations
+     (Anchor : Node_Id; Obligations : Obligation_Vectors.Vector);
+   --  Record Obligations to be checked by proof before Anchor
+
+   package Obligation_Maps is new
+     Ada.Containers.Hashed_Maps
+       (Key_Type        => Node_Id,
+        Element_Type    => Obligation_Vectors.Vector,
+        Hash            => Node_Hash,
+        Equivalent_Keys => "=",
+        "="             => Obligation_Vectors."=");
+
+   Obligation_Map : Obligation_Maps.Map;
+   --  Disjointness obligations, indexed by the statement or declaration
+   --  before which they should be checked
 
    procedure Check_Package_Spec (Id : Entity_Id);
    --  Check the package visible and private declarations in the current
@@ -896,10 +932,20 @@ package body Gnat2Why.Borrow_Checker is
    --  types.
 
    function Is_Prefix_Or_Almost
-     (Pref : Node_Id; Expr : Expr_Or_Ent) return Boolean;
+     (Pref         : Node_Id;
+      Expr         : Expr_Or_Ent;
+      Pairs        : access Index_Pair_Vectors.Vector := null;
+      Conservative : Boolean := False) return Boolean;
    --  Determine if the candidate Prefix is indeed a prefix of Expr, or almost
    --  a prefix, in the sense that they could still refer to overlapping memory
-   --  locations.
+   --  locations. If Pairs is not null, components at indexes which are not
+   --  known at compile time are considered to overlap only if all such
+   --  indexes are equal, and the corresponding pairs of indexes of Pref and
+   --  Expr (in this order) are appended to Pairs.
+   --  If Conservative is True, components at different indexes are always
+   --  considered to overlap, as was the case before the relaxation, so that
+   --  the set of programs accepted by legality checks such as the one on
+   --  At_End_Borrow calls is unchanged.
 
    procedure Merge_Env
      (Source : in out Perm_Env;
@@ -2316,7 +2362,8 @@ package body Gnat2Why.Borrow_Checker is
 
                      pragma Assert (Borrowed_Bag.Length = 1);
                      if Is_Prefix_Or_Almost
-                          (Pref => Borrowed_Bag.First_Element, Expr => +Actual)
+                          (Pref => Borrowed_Bag.First_Element, Expr => +Actual,
+                           Conservative => True)
                      then
                         Brower := Key.K;
                         exit;
@@ -2359,7 +2406,8 @@ package body Gnat2Why.Borrow_Checker is
 
                      pragma Assert (Borrowed_Bag.Length = 1);
                      if Is_Prefix_Or_Almost
-                          (Pref => Borrowed_Bag.First_Element, Expr => +Actual)
+                          (Pref => Borrowed_Bag.First_Element, Expr => +Actual,
+                           Conservative => True)
                      then
                         Brower := Key.K;
                         exit;
@@ -3707,6 +3755,8 @@ package body Gnat2Why.Borrow_Checker is
    ------------------------
 
    procedure Check_Not_Borrowed (Expr : Expr_Or_Ent; Root : Entity_Id) is
+      Obligations : aliased Obligation_Vectors.Vector;
+      Anchor      : Node_Id := Empty;
    begin
       --  An expression without root object cannot be borrowed
 
@@ -3715,11 +3765,24 @@ package body Gnat2Why.Borrow_Checker is
       end if;
 
       --  Otherwise, try to match the expression with one of the borrowed
-      --  expressions.
+      --  expressions. Conflicts which only depend on the value of indexes
+      --  are left to proof when they can be checked before the enclosing
+      --  statement or declaration.
+
+      if not Expr.Is_Ent then
+         Anchor := Disjointness_Check_Anchor (Expr.Expr);
+      end if;
 
       declare
-         Borrowed : constant Node_Id := Check_On_Borrowed (Expr);
+         Borrowed : constant Node_Id :=
+           Check_On_Borrowed
+             (Expr,
+              (if Present (Anchor) then Obligations'Access else null));
       begin
+         if No (Borrowed) and then not Obligations.Is_Empty then
+            Record_Obligations (Anchor, Obligations);
+         end if;
+
          if Present (Borrowed) then
             if Expr.Is_Ent then
                BC_Error
@@ -3780,13 +3843,65 @@ package body Gnat2Why.Borrow_Checker is
    -- Check_On_Borrowed --
    -----------------------
 
-   function Check_On_Borrowed (Expr : Expr_Or_Ent) return Node_Id is
+   function Check_On_Borrowed
+     (Expr        : Expr_Or_Ent;
+      Obligations : access Obligation_Vectors.Vector := null) return Node_Id
+   is
       Key     : Variable_Maps.Key_Option := Get_First_Key (Current_Borrowers);
       Var     : Entity_Id;
       Current : constant Node_Id :=
         (if not Expr.Is_Ent
          then Get_Observed_Or_Borrowed_Expr (Expr.Expr)
          else Types.Empty);
+
+      function Conflicts
+        (Borrowed : Node_Id; Pref : Node_Id; Rest : Expr_Or_Ent)
+         return Boolean;
+      --  Return True if Pref and Rest might overlap unconditionally. If
+      --  Obligations is not null and the overlap only depends on indexes
+      --  whose values are frozen in Borrowed, append the corresponding
+      --  obligation to Obligations and return False. Borrowed is either
+      --  Pref or Rest.
+
+      ---------------
+      -- Conflicts --
+      ---------------
+
+      function Conflicts
+        (Borrowed : Node_Id; Pref : Node_Id; Rest : Expr_Or_Ent)
+         return Boolean
+      is
+         Pairs : aliased Index_Pair_Vectors.Vector;
+      begin
+         if Obligations = null then
+            return Is_Prefix_Or_Almost (Pref, Rest);
+         elsif not Is_Prefix_Or_Almost (Pref, Rest, Pairs'Access) then
+            return False;
+         elsif Pairs.Is_Empty then
+            return True;
+         end if;
+
+         --  Put the indexes of the borrowed expression first
+
+         if Borrowed /= Pref then
+            for Pair of Pairs loop
+               Pair := (Pair.Access_Index, Pair.Borrowed_Index);
+            end loop;
+         end if;
+
+         for Pair of Pairs loop
+            if not Is_Frozen_Index (Pair.Borrowed_Index) then
+               return True;
+            end if;
+         end loop;
+
+         Obligations.Append
+           (Disjointness_Obligation'
+              (Borrowed    => Borrowed,
+               Access_Expr => Current,
+               Pairs       => Pairs));
+         return False;
+      end Conflicts;
 
    begin
       --  For every borrowed object, check that:
@@ -3796,11 +3911,11 @@ package body Gnat2Why.Borrow_Checker is
       while Key.Present loop
          Var := Key.K;
          for Borrowed of Get (Current_Borrowers, Var) loop
-            if Is_Prefix_Or_Almost (Pref => Borrowed, Expr => Expr)
+            if Conflicts (Borrowed, Pref => Borrowed, Rest => Expr)
               or else
                 (if Expr.Is_Ent
                  then Get_Root_Object (Borrowed) = Expr.Ent
-                 else Is_Prefix_Or_Almost (Current, +Borrowed))
+                 else Conflicts (Borrowed, Pref => Current, Rest => +Borrowed))
             then
                return Borrowed;
             end if;
@@ -3811,6 +3926,117 @@ package body Gnat2Why.Borrow_Checker is
 
       return Empty;
    end Check_On_Borrowed;
+
+   -------------------------------
+   -- Disjointness_Check_Anchor --
+   -------------------------------
+
+   function Disjointness_Check_Anchor (Expr : Node_Id) return Node_Id is
+      N : Node_Id := Parent (Expr);
+   begin
+      while Present (N) loop
+         if Nkind (N)
+           in N_Assignment_Statement
+            | N_Object_Declaration
+            | N_Procedure_Call_Statement
+         then
+            return N;
+
+         --  Expressions in these constructs might be evaluated several
+         --  times, or with values that are not available before the
+         --  enclosing statement.
+
+         elsif Nkind (N)
+           in N_Quantified_Expression
+            | N_Iterated_Component_Association
+            | N_Iterated_Element_Association
+            | N_Expression_With_Actions
+            | N_Statement_Other_Than_Procedure_Call
+            | N_Declaration
+            | N_Pragma
+         then
+            return Empty;
+         end if;
+
+         N := Parent (N);
+      end loop;
+
+      return Empty;
+   end Disjointness_Check_Anchor;
+
+   ------------------------------
+   -- Disjointness_Obligations --
+   ------------------------------
+
+   function Disjointness_Obligations
+     (Stmt_Or_Decl : Node_Id) return Obligation_Vectors.Vector
+   is
+      C : constant Obligation_Maps.Cursor :=
+        Obligation_Map.Find (Stmt_Or_Decl);
+   begin
+      if Obligation_Maps.Has_Element (C) then
+         return Obligation_Map (C);
+      else
+         return Obligation_Vectors.Empty_Vector;
+      end if;
+   end Disjointness_Obligations;
+
+   ---------------------
+   -- Is_Frozen_Index --
+   ---------------------
+
+   function Is_Frozen_Index (Expr : Node_Id) return Boolean is
+   begin
+      if SPARK_Atree.Compile_Time_Known_Value (Expr) then
+         return True;
+      end if;
+
+      case Nkind (Expr) is
+         when N_Identifier | N_Expanded_Name =>
+            return Ekind (Entity (Expr))
+              in E_Constant | E_In_Parameter | E_Enumeration_Literal
+                 | E_Named_Integer;
+
+         when N_Binary_Op =>
+            return Is_Frozen_Index (Left_Opnd (Expr))
+              and then Is_Frozen_Index (Right_Opnd (Expr));
+
+         when N_Unary_Op =>
+            return Is_Frozen_Index (Right_Opnd (Expr));
+
+         when N_Qualified_Expression | N_Type_Conversion =>
+            return Is_Frozen_Index (Expression (Expr));
+
+         when others =>
+            return False;
+      end case;
+   end Is_Frozen_Index;
+
+   ------------------------
+   -- Record_Obligations --
+   ------------------------
+
+   procedure Record_Obligations
+     (Anchor : Node_Id; Obligations : Obligation_Vectors.Vector)
+   is
+      Position : Obligation_Maps.Cursor;
+      Inserted : Boolean;
+   begin
+      Obligation_Map.Insert
+        (Anchor, Obligation_Vectors.Empty_Vector, Position, Inserted);
+
+      --  The same expression might be checked several times, for example
+      --  when analyzing loops.
+
+      for Obligation of Obligations loop
+         if not (for some Existing of Obligation_Map (Position) =>
+                   Existing.Borrowed = Obligation.Borrowed
+                   and then Existing.Access_Expr = Obligation.Access_Expr)
+         then
+            Obligation_Map (Position).Append (Obligation);
+         end if;
+      end loop;
+   end Record_Obligations;
 
    -----------------------
    -- Check_On_Observed --
@@ -5328,7 +5554,10 @@ package body Gnat2Why.Borrow_Checker is
    -------------------------
 
    function Is_Prefix_Or_Almost
-     (Pref : Node_Id; Expr : Expr_Or_Ent) return Boolean
+     (Pref         : Node_Id;
+      Expr         : Expr_Or_Ent;
+      Pairs        : access Index_Pair_Vectors.Vector := null;
+      Conservative : Boolean := False) return Boolean
    is
 
       type Expr_Array is array (Positive range <>) of Node_Or_Entity_Id;
@@ -5339,6 +5568,35 @@ package body Gnat2Why.Borrow_Checker is
       pragma Precondition (Is_Path_Expression (Expr));
       --  Return the sequence of expressions that make up a path, excluding
       --  slices.
+
+      function Is_Conversion (N : Node_Id) return Boolean
+      is (Nkind (N)
+          in N_Qualified_Expression
+           | N_Type_Conversion
+           | N_Unchecked_Type_Conversion);
+
+      function Statically_Disjoint_Indexes
+        (Left, Right : Node_Id) return Boolean
+      with
+        Pre =>
+          Nkind (Left) = N_Indexed_Component
+          and then Nkind (Right) = N_Indexed_Component;
+      --  Return True if Left and Right are known at compile time to denote
+      --  different components of the same array, that is, their indexes are
+      --  known at compile time and different in at least one dimension.
+      --  Indexes are only compared when the indexed prefixes are not
+      --  conversions or qualifications, as Get_Expr_Array removes them and a
+      --  conversion to a constrained array subtype may slide the bounds.
+
+      function Append_Dynamic_Pairs (Left, Right : Node_Id) return Boolean
+      with
+        Pre =>
+          Pairs /= null
+          and then Nkind (Left) = N_Indexed_Component
+          and then Nkind (Right) = N_Indexed_Component;
+      --  Append to Pairs the pairs of indexes of Left and Right which are not
+      --  known at compile time to be equal. Return False if this is not
+      --  possible, because the indexed prefixes are conversions.
 
       --------------------
       -- Get_Expr_Array --
@@ -5377,6 +5635,72 @@ package body Gnat2Why.Borrow_Checker is
          end case;
       end Get_Expr_Array;
 
+      ---------------------------------
+      -- Statically_Disjoint_Indexes --
+      ---------------------------------
+
+      function Statically_Disjoint_Indexes
+        (Left, Right : Node_Id) return Boolean
+      is
+         Left_Index  : Node_Id := First (Expressions (Left));
+         Right_Index : Node_Id := First (Expressions (Right));
+
+      begin
+         if Is_Conversion (Prefix (Left))
+           or else Is_Conversion (Prefix (Right))
+         then
+            return False;
+         end if;
+
+         while Present (Left_Index) loop
+            pragma Assert (Present (Right_Index));
+
+            if SPARK_Atree.Compile_Time_Known_Value (Left_Index)
+              and then SPARK_Atree.Compile_Time_Known_Value (Right_Index)
+              and then SPARK_Atree.Expr_Value (Left_Index)
+                       /= SPARK_Atree.Expr_Value (Right_Index)
+            then
+               return True;
+            end if;
+
+            Next (Left_Index);
+            Next (Right_Index);
+         end loop;
+
+         return False;
+      end Statically_Disjoint_Indexes;
+
+      --------------------------
+      -- Append_Dynamic_Pairs --
+      --------------------------
+
+      function Append_Dynamic_Pairs (Left, Right : Node_Id) return Boolean is
+         Left_Index  : Node_Id := First (Expressions (Left));
+         Right_Index : Node_Id := First (Expressions (Right));
+
+      begin
+         if Is_Conversion (Prefix (Left))
+           or else Is_Conversion (Prefix (Right))
+         then
+            return False;
+         end if;
+
+         while Present (Left_Index) loop
+            if not SPARK_Atree.Compile_Time_Known_Value (Left_Index)
+              or else not SPARK_Atree.Compile_Time_Known_Value (Right_Index)
+            then
+               Pairs.Append
+                 (Index_Pair'
+                    (Borrowed_Index => Left_Index, Access_Index => Right_Index));
+            end if;
+
+            Next (Left_Index);
+            Next (Right_Index);
+         end loop;
+
+         return True;
+      end Append_Dynamic_Pairs;
+
       --  Local variables
 
       Prefix_Path : constant Expr_Array := Get_Expr_Array (Pref);
@@ -5390,6 +5714,26 @@ package body Gnat2Why.Borrow_Checker is
 
       Common_Len : constant Positive :=
         Positive'Min (Prefix_Path'Length, Expr_Path'Length);
+
+      Unconditional : Boolean := False;
+      --  Whether some components at indexes which are not known at compile
+      --  time cannot be checked for disjointness by the caller
+
+      function Overlap return Boolean;
+      --  Return True, and clear Pairs if the overlap is unconditional
+
+      -------------
+      -- Overlap --
+      -------------
+
+      function Overlap return Boolean is
+      begin
+         if Pairs /= null and then Unconditional then
+            Pairs.Clear;
+         end if;
+
+         return True;
+      end Overlap;
 
       --  Start of processing for Is_Prefix_Or_Almost
 
@@ -5409,8 +5753,27 @@ package body Gnat2Why.Borrow_Checker is
             end if;
 
             case Nkind (Prefix_Elt) is
-               when N_Explicit_Dereference | N_Indexed_Component =>
+               when N_Explicit_Dereference                       =>
                   null;
+
+               --  Components at statically different indexes are disjoint.
+               --  Otherwise, if Pairs is not null, record the indexes which
+               --  are not known at compile time, so that the caller can
+               --  check their disjointness. Otherwise, conservatively
+               --  consider that they may overlap.
+
+               when N_Indexed_Component                          =>
+                  if Conservative then
+                     null;
+
+                  elsif Statically_Disjoint_Indexes (Prefix_Elt, Expr_Elt) then
+                     return False;
+
+                  elsif Pairs /= null
+                    and then not Append_Dynamic_Pairs (Prefix_Elt, Expr_Elt)
+                  then
+                     Unconditional := True;
+                  end if;
 
                when N_Op_Ne | N_Op_Eq | N_Attribute_Reference    =>
                   --  Prefix and Expr cannot be equality operators together,
@@ -5438,7 +5801,7 @@ package body Gnat2Why.Borrow_Checker is
       --  point the prefix property holds.
 
       if Expr_Path'Length >= Prefix_Path'Length then
-         return True;
+         return Overlap;
 
       --  Otherwise check if none of the remaining path elements in the
       --  candidate prefix involve a dereference.
@@ -5450,7 +5813,7 @@ package body Gnat2Why.Borrow_Checker is
             end if;
          end loop;
 
-         return True;
+         return Overlap;
       end if;
    end Is_Prefix_Or_Almost;
 
