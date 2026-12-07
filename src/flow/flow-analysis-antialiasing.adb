@@ -27,6 +27,7 @@ with Errout_Wrapper;            use Errout_Wrapper;
 with Flow_Classwide;            use Flow_Classwide;
 with Flow_Error_Messages;       use Flow_Error_Messages;
 with Flow_Utility;              use Flow_Utility;
+with Gnat2Why_Args;
 with Namet;                     use Namet;
 with Nlists;                    use Nlists;
 with Output;                    use Output;
@@ -37,6 +38,7 @@ with Sinfo.Utils;               use Sinfo.Utils;
 with Snames;                    use Snames;
 with SPARK_Definition.Annotate; use SPARK_Definition.Annotate;
 with SPARK_Util;                use SPARK_Util;
+with SPARK_Util.Subprograms;    use SPARK_Util.Subprograms;
 with Sprint;                    use Sprint;
 with VC_Kinds;                  use VC_Kinds;
 with Why;
@@ -61,19 +63,48 @@ package body Flow.Analysis.Antialiasing is
 
    Aliasing_Status : Aliasing_Statuses.Map := Aliasing_Statuses.Empty_Map;
 
+   package Index_Disjointness_Maps is new
+     Ada.Containers.Hashed_Maps
+       (Key_Type        => Node_Id,
+        Element_Type    => Index_Disjointness_Vectors.Vector,
+        Hash            => Node_Hash,
+        Equivalent_Keys => "=",
+        "="             => Index_Disjointness_Vectors."=");
+
+   Index_Disjointness_Checks : Index_Disjointness_Maps.Map;
+   --  Aliasing checks on calls left to proof, see
+   --  Get_Index_Disjointness_For_Proof.
+
    function Check_Ranges
      (Range_A : Node_Id; Range_B : Node_Id)
       return Non_Obvious_Aliasing_Check_Result;
    --  Checks two ranges for potential overlap
 
    function Aliasing
-     (A, B : Node_Id; A_Formal, B_Formal : Entity_Id)
+     (A, B     : Node_Id;
+      A_Formal : Entity_Id;
+      B_Formal : Entity_Id;
+      Pairs    : out Actual_Index_Pair_Vectors.Vector)
       return Computed_Aliasing_Result
    with
      Pre =>
        (Is_Formal (A_Formal) or else Is_Function_With_Side_Effects (A_Formal))
        and then (No (B_Formal) or else Is_Formal (B_Formal));
-   --  Returns if A and B alias
+   --  Returns if A and B alias. If they can only alias when indexes which are
+   --  not known at compile time are equal, return Possible_Aliasing and set
+   --  Pairs to these indexes. Otherwise, Pairs is empty.
+
+   function Aliasing_Of_Paths
+     (A, B       : Node_Id;
+      A_Formal   : Entity_Id;
+      B_Formal   : Entity_Id;
+      Pairs      : in out Actual_Index_Pair_Vectors.Vector;
+      Index_Only : in out Boolean;
+      Warn       : in out Boolean) return Computed_Aliasing_Result;
+   --  Implementation of Aliasing. Pairs are the indexes not known at compile
+   --  time encountered along the paths, Index_Only is set to False if some
+   --  other construct prevents a precise result, and Warn is set to True if
+   --  the result might be spurious because of array components.
 
    function Is_Immutable (F : Entity_Id) return Boolean
    with Pre => Is_Formal (F);
@@ -95,6 +126,7 @@ package body Flow.Analysis.Antialiasing is
 
    procedure Check_Node_Against_Node
      (FA       : in out Flow_Analysis_Graphs;
+      Call     : Node_Id;
       A, B     : Node_Or_Entity_Id;
       A_Formal : Entity_Id;
       B_Formal : Entity_Id;
@@ -111,7 +143,15 @@ package body Flow.Analysis.Antialiasing is
    --  the LHS of assignment that has call with side effects as the RHS. The
    --  formal for B can be Empty, which represents a global. Error are emitted
    --  at Error_N, which is expression that best describes the cause of
-   --  aliasing.
+   --  aliasing. If Call is a procedure or entry call statement and A and B
+   --  can only alias at indexes which are not known at compile time, record
+   --  a check for proof instead of emitting a message.
+
+   function Proof_Will_Check (E : Entity_Id) return Boolean;
+   --  Return True if proof analyzes the body of E, so that checks left to
+   --  proof in E are not lost. This is not the case in flow-only modes,
+   --  with Skip_Proof annotations, when another subprogram is analyzed, or
+   --  when E is only analyzed in the context of its calls.
 
    procedure Trace_Line (Txt : String);
    procedure Trace_Two_Nodes
@@ -210,9 +250,13 @@ package body Flow.Analysis.Antialiasing is
    -- Aliasing --
    --------------
 
-   function Aliasing
-     (A, B : Node_Id; A_Formal, B_Formal : Entity_Id)
-      return Computed_Aliasing_Result
+   function Aliasing_Of_Paths
+     (A, B       : Node_Id;
+      A_Formal   : Entity_Id;
+      B_Formal   : Entity_Id;
+      Pairs      : in out Actual_Index_Pair_Vectors.Vector;
+      Index_Only : in out Boolean;
+      Warn       : in out Boolean) return Computed_Aliasing_Result
    is
       function Is_Interesting (N : Node_Id) return Boolean
       with Pre => Nkind (N) in N_Defining_Identifier | N_Subexpr;
@@ -735,7 +779,10 @@ package body Flow.Analysis.Antialiasing is
                               null;
 
                            when LE | GE | Unknown =>
-                              Warning_Msg_N (Warn_Alias_Array, A);
+                              Warn := True;
+                              Pairs.Append
+                                (Actual_Index_Pair'
+                                   (Left => Index_A, Right => Index_B));
                               Definitive_Result := False;
                         end case;
 
@@ -761,6 +808,7 @@ package body Flow.Analysis.Antialiasing is
                         null;
 
                      when Possible_Aliasing =>
+                        Index_Only := False;
                         Definitive_Result := False;
                   end case;
 
@@ -789,6 +837,7 @@ package body Flow.Analysis.Antialiasing is
 
             Trace_Line ("   -> slice v.s. index is difficult - bailing out");
 
+            Index_Only := False;
             return Possible_Aliasing;
 
          else
@@ -814,7 +863,54 @@ package body Flow.Analysis.Antialiasing is
       else
          return Possible_Aliasing;
       end if;
+   end Aliasing_Of_Paths;
+
+   --------------
+   -- Aliasing --
+   --------------
+
+   function Aliasing
+     (A, B     : Node_Id;
+      A_Formal : Entity_Id;
+      B_Formal : Entity_Id;
+      Pairs    : out Actual_Index_Pair_Vectors.Vector)
+      return Computed_Aliasing_Result
+   is
+      Index_Only : Boolean := True;
+      Warn       : Boolean := False;
+      Result     : Computed_Aliasing_Result;
+   begin
+      Pairs.Clear;
+      Result :=
+        Aliasing_Of_Paths (A, B, A_Formal, B_Formal, Pairs, Index_Only, Warn);
+
+      if Result = Possible_Aliasing
+        and then Index_Only
+        and then not Pairs.Is_Empty
+      then
+         return Result;
+      end if;
+
+      if Warn then
+         Warning_Msg_N (Warn_Alias_Array, A);
+      end if;
+
+      Pairs.Clear;
+      return Result;
    end Aliasing;
+
+   ----------------------
+   -- Proof_Will_Check --
+   ----------------------
+
+   function Proof_Will_Check (E : Entity_Id) return Boolean is
+   begin
+      return
+        Gnat2Why_Args.Mode in GPM_Prove | GPM_All
+        and then Ekind (E) in Entry_Kind | E_Function | E_Procedure
+        and then Analysis_Requested (E, With_Inlined => False) = Analyzed
+        and then not Has_Skip_Proof_Annotation (E);
+   end Proof_Will_Check;
 
    ------------------
    -- Is_Immutable --
@@ -855,6 +951,7 @@ package body Flow.Analysis.Antialiasing is
 
    procedure Check_Node_Against_Node
      (FA       : in out Flow_Analysis_Graphs;
+      Call     : Node_Id;
       A, B     : Node_Or_Entity_Id;
       A_Formal : Entity_Id;
       B_Formal : Entity_Id;
@@ -864,10 +961,45 @@ package body Flow.Analysis.Antialiasing is
       Msg    : Unbounded_String := Null_Unbounded_String;
       B_Node : Node_Id;
 
+      Pairs : Actual_Index_Pair_Vectors.Vector;
+
       Current_Status : constant Computed_Aliasing_Result :=
-        Aliasing (A, B, A_Formal, B_Formal);
+        Aliasing (A, B, A_Formal, B_Formal, Pairs);
 
    begin
+      --  Leave aliasing at indexes not known at compile time to proof. This
+      --  is only done for procedure and entry call statements, where proof
+      --  can emit the check before the call, and only when proof
+      --  translates the call: not for calls inlined by the frontend.
+
+      if not Pairs.Is_Empty
+        and then
+          Nkind (Call) in N_Procedure_Call_Statement | N_Entry_Call_Statement
+        and then Proof_Will_Check (FA.Spec_Entity)
+        and then
+          not Is_Local_Subprogram_Always_Inlined (Get_Called_Entity (Call))
+      then
+         declare
+            Position : Index_Disjointness_Maps.Cursor;
+            Inserted : Boolean;
+         begin
+            Index_Disjointness_Checks.Insert
+              (Call, Index_Disjointness_Vectors.Empty_Vector, Position,
+               Inserted);
+            Index_Disjointness_Checks (Position).Append
+              (Index_Disjointness'(Actual => Error_N, Pairs => Pairs));
+         end;
+
+         Status := Computed_Aliasing_Result'Max (Status, Current_Status);
+         return;
+      end if;
+
+      --  Otherwise, Aliasing did not emit the warning on array components
+
+      if not Pairs.Is_Empty then
+         Warning_Msg_N (Warn_Alias_Array, A);
+      end if;
+
       case Current_Status is
          when Impossible                            =>
             return;
@@ -1011,6 +1143,7 @@ package body Flow.Analysis.Antialiasing is
 
             Check_Node_Against_Node
               (FA       => FA,
+               Call     => N,
                A        => Actual,
                B        => Other_Actual,
                A_Formal => Formal,
@@ -1045,6 +1178,7 @@ package body Flow.Analysis.Antialiasing is
             for G of Reads_Only loop
                Check_Node_Against_Node
                  (FA       => FA,
+                  Call     => N,
                   A        => Actual,
                   B        => G,
                   A_Formal => Formal,
@@ -1070,6 +1204,7 @@ package body Flow.Analysis.Antialiasing is
             for G of Writes_Or_Reads loop
                Check_Node_Against_Node
                  (FA       => FA,
+                  Call     => N,
                   A        => Actual,
                   B        => G,
                   A_Formal => Formal,
@@ -1089,6 +1224,7 @@ package body Flow.Analysis.Antialiasing is
             if LHS_Var.Kind = Direct_Mapping then
                Check_Node_Against_Node
                  (FA       => FA,
+                  Call     => N,
                   A        => Get_Direct_Mapping_Id (LHS_Var),
                   B        => Actual,
                   A_Formal => Get_Called_Entity (N),
@@ -1210,6 +1346,22 @@ package body Flow.Analysis.Antialiasing is
          then Aliasing_Status (C)
          else Unchecked);
    end Get_Aliasing_Status_For_Proof;
+
+   --------------------------------------
+   -- Get_Index_Disjointness_For_Proof --
+   --------------------------------------
+
+   function Get_Index_Disjointness_For_Proof
+     (N : Node_Id) return Index_Disjointness_Vectors.Vector
+   is
+      C : constant Index_Disjointness_Maps.Cursor :=
+        Index_Disjointness_Checks.Find (N);
+   begin
+      return
+        (if Index_Disjointness_Maps.Has_Element (C)
+         then Index_Disjointness_Checks (C)
+         else Index_Disjointness_Vectors.Empty_Vector);
+   end Get_Index_Disjointness_For_Proof;
 
    --  Debug routines, localised to declutter code coverage analysis
    pragma Annotate (Xcov, Exempt_On, "Compilation-dependent debug code");

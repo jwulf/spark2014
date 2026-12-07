@@ -948,7 +948,9 @@ package body Gnat2Why.Expr is
      (Stmt_Or_Decl : Node_Id; Params : Transformation_Params) return W_Prog_Id;
    --  Return a program checking that the paths accessed in Stmt_Or_Decl are
    --  disjoint from the borrowed expressions they could overlap with, as
-   --  required by the borrow checker.
+   --  required by the borrow checker, and that the actual parameters of a
+   --  call statement Stmt_Or_Decl do not alias, when this depends on indexes
+   --  which are not known at compile time.
 
    function Transform_Expr_Or_Identifier
      (N      : Node_Or_Entity_Id;
@@ -23255,6 +23257,44 @@ package body Gnat2Why.Expr is
          end;
       end loop;
 
+      if Nkind (Stmt_Or_Decl)
+        in N_Procedure_Call_Statement | N_Entry_Call_Statement
+      then
+         for Check of Get_Index_Disjointness_For_Proof (Stmt_Or_Decl) loop
+            declare
+               Disjuncts : W_Pred_Array (1 .. Integer (Check.Pairs.Length));
+               Last      : Natural := 0;
+            begin
+               for Pair of Check.Pairs loop
+                  declare
+                     Ty : constant W_Type_Id :=
+                       Base_Why_Type (Pair.Left, Pair.Right);
+                  begin
+                     Last := Last + 1;
+                     Disjuncts (Last) :=
+                       New_Comparison
+                         (Symbol => Why_Neq,
+                          Left   => Transform_Term (Pair.Left, Ty, Params),
+                          Right  => Transform_Term (Pair.Right, Ty, Params));
+                  end;
+               end loop;
+
+               --  ??? Use a dedicated check kind, see above
+
+               Append
+                 (Result,
+                  New_Located_Assert
+                    (Ada_Node   => Check.Actual,
+                     Pred       => New_Or_Pred (Disjuncts),
+                     Reason     => VC_Assert,
+                     Kind       => EW_Assert,
+                     Check_Info =>
+                       New_Check_Info
+                         (Details => "actual parameters might be aliased")));
+            end;
+         end loop;
+      end if;
+
       return +Result;
    end Transform_Disjointness_Checks;
 
@@ -30148,7 +30188,9 @@ package body Gnat2Why.Expr is
                 Assert_And_Cut      => Cut_Assertion));
    begin
       if Nkind (Stmt_Or_Decl)
-        in N_Assignment_Statement | N_Procedure_Call_Statement
+        in N_Assignment_Statement
+         | N_Procedure_Call_Statement
+         | N_Entry_Call_Statement
       then
          Append (Seq, Transform_Disjointness_Checks (Stmt_Or_Decl, Params));
       end if;

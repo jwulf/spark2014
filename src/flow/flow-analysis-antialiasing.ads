@@ -23,6 +23,8 @@
 
 --  This package deals with the detection of aliasing
 
+with Ada.Containers.Vectors;
+
 package Flow.Analysis.Antialiasing is
 
    type Aliasing_Check_Result is
@@ -34,6 +36,24 @@ package Flow.Analysis.Antialiasing is
    pragma Ordered (Aliasing_Check_Result);
    --  These statuses represent the computed aliasing status but Unchecked,
    --  which represents the case where a status has not been computed yet.
+
+   type Actual_Index_Pair is record
+      Left, Right : Node_Id;
+   end record;
+   --  Indexes of the same component in two actual parameters
+
+   package Actual_Index_Pair_Vectors is new
+     Ada.Containers.Vectors (Positive, Actual_Index_Pair);
+
+   type Index_Disjointness is record
+      Actual : Node_Id;
+      Pairs  : Actual_Index_Pair_Vectors.Vector;
+   end record;
+   --  Two actual parameters of a call may only overlap if all Pairs designate
+   --  equal indexes. Actual is the location to report the check.
+
+   package Index_Disjointness_Vectors is new
+     Ada.Containers.Vectors (Positive, Index_Disjointness);
 
    procedure Check_Procedure_Call
      (FA : in out Flow_Analysis_Graphs; N : Node_Id)
@@ -61,5 +81,13 @@ package Flow.Analysis.Antialiasing is
    --  It returns the aliasing status if N has been stored in the map,
    --  Unchecked otherwise (which means that Check_Procedure_Call is not been
    --  called yet).
+
+   function Get_Index_Disjointness_For_Proof
+     (N : Node_Id) return Index_Disjointness_Vectors.Vector
+   with Pre => Nkind (N) in N_Entry_Call_Statement | N_Procedure_Call_Statement;
+   --  Return the aliasing checks of call N which were not decided by flow
+   --  analysis because they only depend on indexes which are not known at
+   --  compile time. Proof should check that one of the pairs of indexes
+   --  differs. In this case, the aliasing status of N is Possible_Aliasing.
 
 end Flow.Analysis.Antialiasing;
